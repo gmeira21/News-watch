@@ -11,6 +11,11 @@ on:
         type: boolean
         required: false
         default: false
+      resend_last:
+        description: "Resend the last digest from seen.db (no new search)"
+        type: boolean
+        required: false
+        default: false
 
 jobs:
   run-digest:
@@ -46,8 +51,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
-            python run.py --dry-run
-          else
-            python run.py
-          fi
+          ARGS=""
+          if [ "${{ inputs.dry_run }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
+          if [ "${{ inputs.resend_last }}" = "true" ]; then ARGS="$ARGS --resend-last"; fi
+          python run.py $ARGS

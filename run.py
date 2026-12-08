@@ -137,9 +137,9 @@ def _full_pipeline(limit: int | None, dry_run: bool, send_empty: bool) -> int:
 
     # Dry-run: preview the digest, skip both delivery and store writes.
     if dry_run:
-        msg = deliver_mod.format_digest(deliverable_items, deliverable_judgments)
+        messages = deliver_mod.format_digest(deliverable_items, deliverable_judgments)
         print("\n[RUN] --dry-run: digest preview follows\n")
-        print(msg)
+        print("\n\n----- next message -----\n\n".join(messages))
         print(
             f"\n[RUN] --dry-run: NOT sending to Telegram; "
             f"would have stored {len(fresh_items)} judgments"
@@ -193,6 +193,34 @@ def _full_pipeline(limit: int | None, dry_run: bool, send_empty: bool) -> int:
     return 1 if delivery_failed else 0
 
 
+def _resend_last(dry_run: bool) -> int:
+    """
+    Re-send the digest of the most recent run from seen.db, without
+    fetching or judging again. seen.db keeps title, url, source, verdict
+    and relevance, so PDF links and manual-check reminders are not
+    included in a resend.
+    """
+    store_mod.init_db()
+    rows = [
+        r for r in store_mod.get_last_run()
+        if r["verdict"] in ("news_repost", "sourced_post")
+    ]
+    print(f"[RUN] --resend-last: {len(rows)} deliverable items from the last run")
+    if not rows:
+        return 0
+    items = [
+        {"url": r["url"], "title": r["title"], "source": r["source"],
+         "source_type": "stored"}
+        for r in rows
+    ]
+    judgments = [{"verdict": r["verdict"], "relevance": r["relevance"]} for r in rows]
+    if dry_run:
+        messages = deliver_mod.format_digest(items, judgments)
+        print("\n\n----- next message -----\n\n".join(messages))
+        return 0
+    return 0 if deliver_mod.deliver(items, judgments) else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Navictus News Watch — pipeline orchestrator"
@@ -221,6 +249,12 @@ def main() -> int:
         help="Send a quiet-run digest to Telegram even when there are zero "
              "new items (default: skip Telegram on empty runs)",
     )
+    parser.add_argument(
+        "--resend-last",
+        action="store_true",
+        help="Re-send the last run's digest from seen.db (no fetch, no judge); "
+             "combine with --dry-run to preview",
+    )
     args = parser.parse_args()
 
     load_dotenv()
@@ -230,6 +264,9 @@ def main() -> int:
             store_mod.init_db()
             store_mod._print_stats()
             return 0
+
+        if args.resend_last:
+            return _resend_last(dry_run=args.dry_run)
 
         return _full_pipeline(
             limit=args.limit,

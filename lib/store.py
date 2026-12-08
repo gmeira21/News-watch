@@ -90,6 +90,26 @@ def get_recent(days: int = 7, verdict: str | None = None) -> list[dict[str, Any]
     return [dict(row) for row in rows]
 
 
+def get_last_run(window_minutes: int = 60) -> list[dict[str, Any]]:
+    """
+    Return the items written by the most recent pipeline run: everything
+    whose last_action falls within `window_minutes` of the newest
+    last_action in the store. Highest relevance first.
+    """
+    with sqlite3.connect(_resolve_path()) as conn:
+        conn.row_factory = sqlite3.Row
+        latest = conn.execute("SELECT MAX(last_action) FROM items").fetchone()[0]
+        if latest is None:
+            return []
+        rows = conn.execute(
+            "SELECT url, source, title, first_seen, verdict, relevance, last_action "
+            "FROM items WHERE last_action >= datetime(?, ?) "
+            "ORDER BY relevance DESC, source",
+            (latest, f"-{window_minutes} minutes"),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def _print_stats() -> None:
     with sqlite3.connect(_resolve_path()) as conn:
         conn.row_factory = sqlite3.Row

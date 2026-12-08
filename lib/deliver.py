@@ -9,6 +9,7 @@ chat via the Bot API. Pure formatting + HTTP — no LLM calls.
 import argparse
 import os
 import re
+import time
 from datetime import datetime, timezone
 
 import httpx
@@ -18,6 +19,8 @@ TELEGRAM_API = "https://api.telegram.org"
 SEND_TIMEOUT = 15.0
 # Telegram's hard cap is 4096 chars; we aim a little under to leave buffer.
 TARGET_LEN = 4000
+# Pause between consecutive messages of one digest (Telegram flood limits).
+SPLIT_SEND_DELAY = 1.0
 
 _MD_BODY_SPECIAL = "_*[]()~`>#+-=|{}.!"
 
@@ -107,10 +110,11 @@ def _render_section(
     if not pairs:
         return ""
     lines = [f"*{_escape_md(title_text)}*", ""]
-    for pair in pairs[:cap]:
+    shown = pairs if cap is None else pairs[:cap]
+    for pair in shown:
         item, judgment = pair
         lines.append(_render_line(item, judgment, show_pdf=show_pdf))
-    if len(pairs) > cap:
+    if cap is not None and len(pairs) > cap:
         extra = len(pairs) - cap
         lines.append(_escape_md(f"(+{extra} more — see full log)"))
     return "\n".join(lines)
@@ -118,7 +122,7 @@ def _render_section(
 
 def _build_digest_body(
     grouped: tuple[list, list, list, list],
-    cap: int,
+    cap: int | None,
     include_borderline: bool,
     run_timestamp: datetime,
 ) -> str:
@@ -141,9 +145,10 @@ def _build_digest_body(
 
     # Borderline only appears as a quiet-day fallback when the three
     # primary sections combined have fewer than 3 items to show.
-    shown_above = (
-        min(len(sourced), cap) + min(len(news_repost), cap) + min(len(manual), cap)
-    )
+    def _shown(n: int) -> int:
+        return n if cap is None else min(n, cap)
+
+    shown_above = _shown(len(sourced)) + _shown(len(news_repost)) + _shown(len(manual))
     if include_borderline and shown_above < 3 and borderline:
         s_border = _render_section("Borderline (rated 3)", borderline, 3)
         if s_border:
@@ -152,11 +157,41 @@ def _build_digest_body(
     return "\n\n".join(blocks)
 
 
+def _split_message(text: str, cont_header: str, limit: int = TARGET_LEN) -> list[str]:
+    """
+    Split a MarkdownV2 digest into chunks of at most `limit` chars, cutting
+    only at line boundaries. Every entity (bold title, inline link) lives
+    on a single line, so a line-boundary cut never breaks MarkdownV2.
+    Continuation chunks start with `cont_header`.
+    """
+    chunks: list[str] = []
+    cur = ""
+    for line in text.split("\n"):
+        candidate = line if not cur else f"{cur}\n{line}"
+        if len(candidate) <= limit:
+            cur = candidate
+            continue
+        if cur.strip():
+            chunks.append(cur.rstrip("\n"))
+        if len(line) > limit - len(cont_header) - 2:
+            # Pathological single line; cut it rather than fail the send.
+            line = line[: limit - len(cont_header) - 2].rsplit(" ", 1)[0]
+        cur = f"{cont_header}\n\n{line}" if line.strip() else cont_header
+    if cur.strip():
+        chunks.append(cur.rstrip("\n"))
+    return chunks
+
+
 def format_digest(
     items: list[dict],
     judgments: list[dict],
     run_timestamp: datetime | None = None,
-) -> str:
+) -> list[str]:
+    """
+    Build the digest as one or more MarkdownV2 messages. Every item is
+    listed (no per-section cap); when the text exceeds Telegram's length
+    limit it is split across consecutive messages.
+    """
     if run_timestamp is None:
         run_timestamp = datetime.now(timezone.utc)
     date_str = run_timestamp.strftime("%d %b %Y")
@@ -167,22 +202,14 @@ def format_digest(
     # Empty digest: nothing in any of the four buckets.
     if not (sourced or news_repost or manual or borderline):
         body = _escape_md("Quiet day — no high-relevance items found in this run.")
-        return f"*Navictus News Watch* — {date_str}\n\n{body}"
+        return [f"*Navictus News Watch* — {date_str}\n\n{body}"]
 
-    # Progressive fallback if we blow the 4000-char budget.
-    for cap, with_border in ((8, True), (5, True), (5, False)):
-        msg = _build_digest_body(grouped, cap, with_border, run_timestamp)
-        if len(msg) <= TARGET_LEN:
-            return msg
-
-    print("[DELIVER] WARNING: digest still over length budget after fallbacks; truncating")
-    msg = _build_digest_body(grouped, 5, False, run_timestamp)
-    # Truncate at the last newline boundary that fits, then append a note.
-    truncated = msg[:3900].rsplit("\n", 1)[0]
-    suffix = _escape_md(
-        "(+truncated; raise per-section cap or split into multiple messages)"
-    )
-    return f"{truncated}\n\n{suffix}"
+    msg = _build_digest_body(grouped, None, True, run_timestamp)
+    cont_header = f"*Navictus News Watch* — {date_str} {_escape_md('(cont.)')}"
+    chunks = _split_message(msg, cont_header)
+    if len(chunks) > 1:
+        print(f"[DELIVER] Digest split into {len(chunks)} messages")
+    return chunks
 
 
 # ---------------------------------------------------------------------------
@@ -259,9 +286,13 @@ def deliver(items: list[dict], judgments: list[dict]) -> bool:
         )
         return False
 
-    msg = format_digest(items, judgments)
-    result = send_to_telegram(msg, chat_id, token)
-    ok = bool(result.get("ok"))
+    messages = format_digest(items, judgments)
+    ok = True
+    for i, msg in enumerate(messages):
+        if i:
+            time.sleep(SPLIT_SEND_DELAY)
+        result = send_to_telegram(msg, chat_id, token)
+        ok = ok and bool(result.get("ok"))
     print(f"[DELIVER] deliver() result: {'ok' if ok else 'failed'}")
     return ok
 
@@ -405,8 +436,8 @@ def main() -> None:
 
     if args.test or args.send_test:
         items, judgments = _make_fake_data()
-        msg = format_digest(items, judgments)
-        print(msg)
+        messages = format_digest(items, judgments)
+        print("\n\n----- next message -----\n\n".join(messages))
         if args.send_test:
             load_dotenv()
             token = os.environ.get("TELEGRAM_BOT_TOKEN")
@@ -414,7 +445,8 @@ def main() -> None:
             if not token or not chat_id:
                 print("[DELIVER] cannot send: TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID not set")
                 return
-            send_to_telegram(msg, chat_id, token)
+            for msg in messages:
+                send_to_telegram(msg, chat_id, token)
         return
 
     parser.print_help()
